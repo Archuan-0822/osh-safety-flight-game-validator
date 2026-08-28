@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#071a2f">
+  <meta name="robots" content="noindex,nofollow">
+  <title>通關碼驗證器</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .validator-card { max-width: 760px; }
+    .drop-zone { display: grid; gap: 6px; place-items: center; min-height: 150px; margin: 20px 0 12px; padding: 24px; border: 2px dashed rgba(7, 26, 47, 0.28); border-radius: 14px; background: rgba(255, 255, 255, 0.72); color: #17324d; text-align: center; cursor: pointer; transition: border-color .2s, background .2s; }
+    .drop-zone:hover, .drop-zone:focus-visible, .drop-zone.is-dragover { border-color: #ff8a2a; background: #fff8ed; outline: none; }
+    .drop-zone strong { font-size: 1.05rem; }
+    .drop-zone span { color: #52606d; font-size: .85rem; }
+    .file-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .file-status { min-height: 1.4em; margin: 0 0 12px; color: #52606d; font-size: .85rem; }
+    .result-guide { margin: 16px 0; padding: 12px 14px; border-radius: 10px; background: #f3f7fa; color: #52606d; font-size: .84rem; line-height: 1.6; }
+    .result-guide strong { color: #17324d; }
+    .result-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 20px 0 22px; }
+    .result-stat { padding: 12px 8px; border: 1px solid rgba(7, 26, 47, .2); border-radius: 10px; background: #fff; text-align: center; }
+    .result-stat strong { display: block; color: #071a2f; font-size: 1.35rem; font-weight: 800; line-height: 1.2; }
+    .result-stat span { color: #17324d; font-size: .8rem; font-weight: 700; }
+    #download-xlsx { display: block; margin-top: 6px; }
+    .batch-progress { margin-top: 14px; }
+    .batch-progress progress { width: 100%; height: 10px; }
+    .error-message { color: #b42318; }
+    @media (max-width: 620px) { .result-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  </style>
+</head>
+<body>
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <main class="validator-shell">
+    <section class="validator-card panel">
+      <p class="eyebrow">管理者工具 · 本機處理</p>
+      <h1>通關碼驗證器</h1>
+      <p class="lead">匯入 Forms 回覆檔案，批次確認通關碼。</p>
+
+      <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-controls="file-input">
+        <strong>拖曳檔案到這裡</strong>
+        <span>或點擊選取檔案</span>
+        <span>支援 CSV、ODS、Excel（XLSX／XLSM）</span>
+      </div>
+      <input id="file-input" class="file-input" type="file" accept=".csv,.ods,.xlsx,.xlsm">
+      <p id="file-status" class="file-status">尚未匯入檔案。</p>
+
+      <div class="result-guide">
+        <strong>驗證結果：</strong>
+        有效＝信箱與通關碼相符；無效＝通關碼錯誤或信箱不符；重複＝信箱或通關碼重複；資料不完整＝必要欄位缺漏。
+      </div>
+
+      <button id="validate-button" class="primary-button" type="button" disabled>開始驗證</button>
+      <div id="batch-progress" class="batch-progress" hidden>
+        <progress id="progress-bar" max="100" value="0"></progress>
+        <p id="progress-text" class="field-hint">準備中……</p>
+      </div>
+
+      <section id="result-area" hidden>
+        <div id="result-summary" class="result-summary" aria-live="polite"></div>
+        <button id="download-xlsx" class="secondary-button" type="button" disabled>下載驗證結果 Excel</button>
+      </section>
+
+      <p id="error-message" class="field-hint error-message" role="alert" hidden></p>
+      <aside class="security-note">
+        <strong>本機處理</strong>
+        <p>資料不會上傳，原始 Forms 檔案不會被修改。公開網站不包含這個管理者工具。</p>
+      </aside>
+    </section>
+  </main>
+
+  <script src="passcode.js"></script>
+  <script>
+    "use strict";
+
+    const dropZone = document.querySelector("#drop-zone");
+    const fileInput = document.querySelector("#file-input");
+    const fileStatus = document.querySelector("#file-status");
+    const validateButton = document.querySelector("#validate-button");
+    const progressBox = document.querySelector("#batch-progress");
+    const progressBar = document.querySelector("#progress-bar");
+    const progressText = document.querySelector("#progress-text");
+    const resultArea = document.querySelector("#result-area");
+    const resultSummary = document.querySelector("#result-summary");
+    const downloadButton = document.querySelector("#download-xlsx");
+    const errorMessage = document.querySelector("#error-message");
+
+    let parsedData = null;
+    let validationResults = null;
+    let outputHeaders = null;
+
+    function normalizeText(value = "") { return String(value).replace(/^\uFEFF/, "").trim(); }
+    function normalizeHeader(value = "") { return normalizeText(value).toLowerCase().replace(/[\s_\-（）()：:]/g, ""); }
+
+    async function readTextFile(file) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.slice(2));
+      if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.slice(2));
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+
+    function parseDelimitedText(text) {
+      const source = String(text || "").replace(/^\uFEFF/, "");
+      const delimiter = source.split(/\r?\n/, 1)[0].includes("\t") ? "\t" : ",";
+      const rows = [];
+      let row = [];
+      let cell = "";
+      let quoted = false;
+      for (let index = 0; index < source.length; index += 1) {
+        const character = source[index];
+        const next = source[index + 1];
+        if (character === '"') {
+          if (quoted && next === '"') { cell += '"'; index += 1; } else quoted = !quoted;
+        } else if (!quoted && character === delimiter) { row.push(cell); cell = ""; }
+        else if (!quoted && (character === "\n" || character === "\r")) {
+          if (character === "\r" && next === "\n") index += 1;
+          row.push(cell);
+          if (row.some((value) => normalizeText(value) !== "")) rows.push(row);
+          row = [];
+          cell = "";
+        } else cell += character;
+      }
+      row.push(cell);
+      if (row.some((value) => normalizeText(value) !== "")) rows.push(row);
+      return rows;
+    }
+
+    function localName(node) { return node.localName || node.nodeName.split(":").pop(); }
+    function attrLocal(node, name) {
+      for (const attribute of node.attributes || []) if (attribute.localName === name || attribute.name === name || attribute.name.endsWith(`:${name}`)) return attribute.value;
+      return "";
+    }
+    function parseXml(text) {
+      const xml = new DOMParser().parseFromString(text, "application/xml");
+      if (xml.getElementsByTagName("parsererror").length) throw new Error("檔案內容不是有效的 XML。 ");
+      return xml;
+    }
+    function zipPath(base, target) {
+      const parts = `${base}/${target}`.split("/");
+      const result = [];
+      parts.forEach((part) => { if (!part || part === ".") return; if (part === "..") result.pop(); else result.push(part); });
+      return result.join("/");
+    }
+    async function inflateRaw(bytes) {
+      if (!globalThis.DecompressionStream) throw new Error("目前瀏覽器不支援壓縮檔讀取，請改用最新版 Edge 或 Chrome。 ");
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    async function readZip(file) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let endOffset = -1;
+      for (let offset = bytes.length - 22; offset >= Math.max(0, bytes.length - 65558); offset -= 1) {
+        if (view.getUint32(offset, true) === 0x06054b50) { endOffset = offset; break; }
+      }
+      if (endOffset < 0) throw new Error("找不到有效的壓縮檔結構。 ");
+      const entries = view.getUint16(endOffset + 10, true);
+      const centralOffset = view.getUint32(endOffset + 16, true);
+      const decoder = new TextDecoder("utf-8");
+      const files = new Map();
+      let offset = centralOffset;
+      for (let index = 0; index < entries; index += 1) {
+        if (view.getUint32(offset, true) !== 0x02014b50) throw new Error("壓縮檔目錄格式錯誤。 ");
+        const method = view.getUint16(offset + 10, true);
+        const compressedSize = view.getUint32(offset + 20, true);
+        const nameLength = view.getUint16(offset + 28, true);
+        const extraLength = view.getUint16(offset + 30, true);
+        const commentLength = view.getUint16(offset + 32, true);
+        const localOffset = view.getUint32(offset + 42, true);
+        const name = decoder.decode(bytes.slice(offset + 46, offset + 46 + nameLength));
+        const localNameLength = view.getUint16(localOffset + 26, true);
+        const localExtraLength = view.getUint16(localOffset + 28, true);
+        const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        const compressed = bytes.slice(dataStart, dataStart + compressedSize);
+        if (method !== 0 && method !== 8) throw new Error(`不支援的壓縮方式：${method}。 `);
+        files.set(name, method === 8 ? await inflateRaw(compressed) : compressed);
+        offset += 46 + nameLength + extraLength + commentLength;
+      }
+      return files;
+    }
+
+    function bytesToText(bytes) { return new TextDecoder("utf-8").decode(bytes); }
+    function columnIndexFromReference(reference) {
+      const letters = String(reference).match(/^[A-Z]+/i)?.[0].toUpperCase() || "A";
+      let result = 0;
+      for (const letter of letters) result = result * 26 + letter.charCodeAt(0) - 64;
+      return result - 1;
+    }
+    function firstChildText(node, name) {
+      return [...node.getElementsByTagNameNS("*", name)].map((child) => child.textContent || "").join("");
+    }
+
+    async function parseXlsx(file) {
+      const zip = await readZip(file);
+      const workbook = parseXml(bytesToText(zip.get("xl/workbook.xml")));
+      const relationships = parseXml(bytesToText(zip.get("xl/_rels/workbook.xml.rels")));
+      const sheet = workbook.getElementsByTagNameNS("*", "sheet")[0];
+      if (!sheet) throw new Error("Excel 檔案沒有工作表。 ");
+      const relationshipId = sheet.getAttribute("r:id");
+      const relationship = [...relationships.getElementsByTagNameNS("*", "Relationship")].find((item) => item.getAttribute("Id") === relationshipId);
+      if (!relationship) throw new Error("找不到 Excel 工作表。 ");
+      const target = zipPath("xl", relationship.getAttribute("Target"));
+      const sheetXml = parseXml(bytesToText(zip.get(target)));
+      let sharedStrings = [];
+      if (zip.has("xl/sharedStrings.xml")) {
+        const sharedXml = parseXml(bytesToText(zip.get("xl/sharedStrings.xml")));
+        sharedStrings = [...sharedXml.getElementsByTagNameNS("*", "si")].map((item) => firstChildText(item, "t"));
+      }
+      const rows = [];
+      for (const rowNode of sheetXml.getElementsByTagNameNS("*", "row")) {
+        const row = [];
+        for (const cell of rowNode.getElementsByTagNameNS("*", "c")) {
+          const index = columnIndexFromReference(cell.getAttribute("r"));
+          const type = cell.getAttribute("t");
+          const valueNode = cell.getElementsByTagNameNS("*", "v")[0];
+          let value = type === "inlineStr" ? firstChildText(cell, "t") : (valueNode?.textContent || "");
+          if (type === "s") value = sharedStrings[Number(value)] ?? "";
+          row[index] = value;
+        }
+        rows.push(row);
+      }
+      return rows;
+    }
+
+    async function parseOds(file) {
+      const zip = await readZip(file);
+      const content = parseXml(bytesToText(zip.get("content.xml")));
+      const table = content.getElementsByTagNameNS("*", "table")[0];
+      if (!table) throw new Error("ODS 檔案沒有工作表。 ");
+      const rows = [];
+      for (const rowNode of table.getElementsByTagNameNS("*", "table-row")) {
+        const row = [];
+        for (const cell of rowNode.childNodes) {
+          if (localName(cell) !== "table-cell" && localName(cell) !== "covered-table-cell") continue;
+          const paragraphs = [...cell.getElementsByTagNameNS("*", "p")];
+          const value = paragraphs.length ? paragraphs.map((paragraph) => paragraph.textContent || "").join("\n") : (cell.textContent || "").trim();
+          const repeats = Math.max(1, Number(attrLocal(cell, "number-columns-repeated")) || 1);
+          for (let repeat = 0; repeat < repeats; repeat += 1) row.push(value);
+        }
+        const rowRepeats = Math.max(1, Number(attrLocal(rowNode, "number-rows-repeated")) || 1);
+        for (let repeat = 0; repeat < rowRepeats; repeat += 1) rows.push([...row]);
+      }
+      return rows;
+    }
+
+    async function parseInputFile(file) {
+      const extension = file.name.toLowerCase().split(".").pop();
+      if (["csv", "tsv", "txt"].includes(extension)) return parseDelimitedText(await readTextFile(file));
+      if (extension === "ods") return parseOds(file);
+      if (["xlsx", "xlsm"].includes(extension)) return parseXlsx(file);
+      throw new Error("不支援這種檔案格式。請使用 CSV、ODS 或 Excel（XLSX／XLSM）。 ");
+    }
+
+    function findColumn(headers, patterns) {
+      const normalized = headers.map(normalizeHeader);
+      const normalizedPatterns = patterns.map(normalizeHeader);
+      for (const pattern of normalizedPatterns) {
+        const index = normalized.findIndex((header) => header === pattern);
+        if (index >= 0) return index;
+      }
+      return normalized.findIndex((header) => normalizedPatterns.some((pattern) => header.includes(pattern)));
+    }
+
+    function prepareData(rows) {
+      if (!rows || rows.length < 2) throw new Error("檔案中沒有足夠的標題列與資料列。 ");
+      const headers = rows[0].map((value, index) => normalizeText(value) || `未命名欄位${index + 1}`);
+      let emailIndex = findColumn(headers, ["電子郵件", "公司電子郵件", "email", "emailaddress", "responders'email", "respondersemail", "信箱", "郵件"]);
+      let codeIndex = findColumn(headers, ["一次性通關碼", "通關碼", "passcode", "completioncode", "code"]);
+      let employeeIndex = findColumn(headers, ["員工編號", "工號", "employeeid", "employeenumber"]);
+      let confirmationIndex = findColumn(headers, ["資料確認", "確認", "confirmation", "consent"]);
+      const usedPositionFallback = headers.length >= 8 && (emailIndex < 0 || codeIndex < 0 || employeeIndex < 0 || confirmationIndex < 0);
+      if (usedPositionFallback) {
+        emailIndex = emailIndex >= 0 ? emailIndex : 3;
+        codeIndex = codeIndex >= 0 ? codeIndex : 5;
+        employeeIndex = employeeIndex >= 0 ? employeeIndex : 6;
+        confirmationIndex = confirmationIndex >= 0 ? confirmationIndex : 7;
+      }
+      if (emailIndex < 0 || codeIndex < 0 || employeeIndex < 0 || confirmationIndex < 0) throw new Error("找不到必要欄位。請確認 Forms 匯出包含八個欄位：ID、開始時間、完成時間、電子郵件、名稱、一次性通關碼、員工編號、資料確認。 ");
+      return { headers, rows: rows.slice(1), emailIndex, codeIndex, employeeIndex, confirmationIndex, usedPositionFallback };
+    }
+
+    function showError(message) { errorMessage.hidden = false; errorMessage.textContent = message; }
+    function clearError() { errorMessage.hidden = true; errorMessage.textContent = ""; }
+    function setFileStatus(message, isError = false) { fileStatus.textContent = message; fileStatus.classList.toggle("error-message", isError); }
+
+    async function handleFile(file) {
+      clearError();
+      parsedData = null;
+      validationResults = null;
+      outputHeaders = null;
+      resultArea.hidden = true;
+      validateButton.disabled = true;
+      downloadButton.disabled = true;
+      if (!file) return;
+      setFileStatus(`正在讀取：${file.name}……`);
+      try {
+        parsedData = prepareData(await parseInputFile(file));
+        setFileStatus(`已匯入：${file.name}（${parsedData.rows.length.toLocaleString("zh-TW")} 筆）`);
+        validateButton.disabled = false;
+      } catch (error) {
+        setFileStatus("檔案讀取失敗。", true);
+        showError(error.message || "無法讀取檔案。 ");
+      }
+    }
+
+    function statusClass(status) { return { 有效: "status-valid", 無效: "status-invalid", 重複: "status-duplicate", "資料不完整": "status-incomplete" }[status] || ""; }
+    function escapeHtml(value) { return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character])); }
+
+    async function validateBatch() {
+      if (!parsedData) return;
+      clearError();
+      validateButton.disabled = true;
+      downloadButton.disabled = true;
+      progressBox.hidden = false;
+      progressBar.value = 0;
+      progressText.textContent = `正在驗證 0／${parsedData.rows.length.toLocaleString("zh-TW")} 筆……`;
+      const rawResults = [];
+      const chunkSize = 100;
+      for (let start = 0; start < parsedData.rows.length; start += chunkSize) {
+        const chunk = parsedData.rows.slice(start, start + chunkSize);
+        const results = await Promise.all(chunk.map(async (row) => {
+          const email = normalizeText(row[parsedData.emailIndex]).toLowerCase();
+          const code = normalizeText(row[parsedData.codeIndex]).toUpperCase();
+          const employeeId = normalizeText(row[parsedData.employeeIndex]);
+          const confirmation = normalizeText(row[parsedData.confirmationIndex]);
+          if (!email || !code || !employeeId || !confirmation) return { status: "資料不完整", reason: "缺少公司信箱、一次性通關碼、員工編號或資料確認。", eligible: "否", valid: false, email, code };
+          const validation = await Passcode.validate(code, email);
+          if (!validation.valid) return { status: "無效", reason: validation.reason, eligible: "否", valid: false, email, code };
+          return { status: "待判定", reason: "通關碼與信箱核對正確。", eligible: "否", valid: true, email, code };
+        }));
+        rawResults.push(...results);
+        const completed = Math.min(start + chunk.length, parsedData.rows.length);
+        progressBar.value = Math.round((completed / parsedData.rows.length) * 100);
+        progressText.textContent = `正在驗證 ${completed.toLocaleString("zh-TW")}／${parsedData.rows.length.toLocaleString("zh-TW")} 筆……`;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const validCodeCounts = new Map();
+      const validEmailCounts = new Map();
+      rawResults.filter((result) => result.valid).forEach((result) => {
+        validCodeCounts.set(result.code, (validCodeCounts.get(result.code) || 0) + 1);
+        validEmailCounts.set(result.email, (validEmailCounts.get(result.email) || 0) + 1);
+      });
+      validationResults = rawResults.map((result) => {
+        if (!result.valid) return result;
+        const duplicateCode = validCodeCounts.get(result.code) > 1;
+        const duplicateEmail = validEmailCounts.get(result.email) > 1;
+        if (duplicateCode || duplicateEmail) {
+          const reasons = [];
+          if (duplicateCode) reasons.push(`同一通關碼出現 ${validCodeCounts.get(result.code)} 次`);
+          if (duplicateEmail) reasons.push(`同一公司信箱出現 ${validEmailCounts.get(result.email)} 次`);
+          return { ...result, status: "重複", reason: reasons.join("；"), eligible: "否" };
+        }
+        return { ...result, status: "有效", eligible: "是" };
+      });
+      outputHeaders = [...parsedData.headers, "驗證結果", "驗證說明", "是否列入抽獎"];
+      const counts = { 有效: 0, 無效: 0, 重複: 0, "資料不完整": 0 };
+      validationResults.forEach((result) => { counts[result.status] += 1; });
+      resultSummary.innerHTML = Object.entries(counts).map(([label, count]) => `<div class="result-stat"><strong>${count.toLocaleString("zh-TW")}</strong><span>${label}</span></div>`).join("");
+      resultArea.hidden = false;
+      progressBar.value = 100;
+      progressText.textContent = `驗證完成，共 ${validationResults.length.toLocaleString("zh-TW")} 筆。`;
+      validateButton.disabled = false;
+      downloadButton.disabled = false;
+    }
+
+    function xmlEscape(value) { return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[character])); }
+    function columnName(index) { let name = ""; let number = index + 1; while (number > 0) { const remainder = (number - 1) % 26; name = String.fromCharCode(65 + remainder) + name; number = Math.floor((number - 1) / 26); } return name; }
+    function buildSheetXml(rows) {
+      return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.map((row, rowIndex) => `<row r="${rowIndex + 1}">${row.map((value, columnIndex) => `<c r="${columnName(columnIndex)}${rowIndex + 1}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(value)}</t></is></c>`).join("")}</row>`).join("")}</sheetData></worksheet>`;
+    }
+    const crcTable = (() => { const table = new Uint32Array(256); for (let index = 0; index < 256; index += 1) { let value = index; for (let bit = 0; bit < 8; bit += 1) value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1); table[index] = value >>> 0; } return table; })();
+    function crc32(bytes) { let value = 0xffffffff; for (const byte of bytes) value = crcTable[(value ^ byte) & 0xff] ^ (value >>> 8); return (value ^ 0xffffffff) >>> 0; }
+    function littleEndian16(value) { return new Uint8Array([value & 0xff, (value >>> 8) & 0xff]); }
+    function littleEndian32(value) { return new Uint8Array([value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff]); }
+    function joinBytes(parts) { const result = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0)); let offset = 0; parts.forEach((part) => { result.set(part, offset); offset += part.length; }); return result; }
+    function buildZip(files) {
+      const encoder = new TextEncoder(); const localParts = []; const centralParts = []; let offset = 0;
+      files.forEach(({ name, content }) => {
+        const nameBytes = encoder.encode(name); const dataBytes = typeof content === "string" ? encoder.encode(content) : content; const checksum = crc32(dataBytes);
+        localParts.push(joinBytes([new Uint8Array([0x50, 0x4b, 0x03, 0x04]), littleEndian16(20), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian32(checksum), littleEndian32(dataBytes.length), littleEndian32(dataBytes.length), littleEndian16(nameBytes.length), littleEndian16(0), nameBytes, dataBytes]));
+        centralParts.push(joinBytes([new Uint8Array([0x50, 0x4b, 0x01, 0x02]), littleEndian16(20), littleEndian16(20), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian32(checksum), littleEndian32(dataBytes.length), littleEndian32(dataBytes.length), littleEndian16(nameBytes.length), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian16(0), littleEndian32(0), littleEndian32(offset), nameBytes]));
+        offset += localParts.at(-1).length;
+      });
+      const locals = joinBytes(localParts); const central = joinBytes(centralParts);
+      return joinBytes([locals, central, joinBytes([new Uint8Array([0x50, 0x4b, 0x05, 0x06]), littleEndian16(0), littleEndian16(0), littleEndian16(files.length), littleEndian16(files.length), littleEndian32(central.length), littleEndian32(locals.length), littleEndian16(0)])]);
+    }
+    function buildXlsx(rows) {
+      const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`;
+      const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+      const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="驗證結果" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+      const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`;
+      return buildZip([{ name: "[Content_Types].xml", content: contentTypes }, { name: "_rels/.rels", content: rootRels }, { name: "xl/workbook.xml", content: workbook }, { name: "xl/_rels/workbook.xml.rels", content: workbookRels }, { name: "xl/worksheets/sheet1.xml", content: buildSheetXml(rows) }]);
+    }
+    function downloadXlsx() {
+      const rows = [outputHeaders, ...parsedData.rows.map((row, index) => [...row, validationResults[index].status, validationResults[index].reason, validationResults[index].eligible])];
+      const blob = new Blob([buildXlsx(rows)], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `Forms_通關碼驗證結果_${new Date().toISOString().slice(0, 10)}.xlsx`; document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    fileInput.addEventListener("change", () => handleFile(fileInput.files?.[0]));
+    dropZone.addEventListener("click", () => fileInput.click());
+    dropZone.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInput.click(); } });
+    dropZone.addEventListener("dragover", (event) => { event.preventDefault(); dropZone.classList.add("is-dragover"); });
+    dropZone.addEventListener("dragleave", () => dropZone.classList.remove("is-dragover"));
+    dropZone.addEventListener("drop", (event) => { event.preventDefault(); dropZone.classList.remove("is-dragover"); handleFile(event.dataTransfer.files?.[0]); });
+    validateButton.addEventListener("click", validateBatch);
+    downloadButton.addEventListener("click", downloadXlsx);
+  </script>
+</body>
+</html>
